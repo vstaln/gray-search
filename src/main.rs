@@ -55,7 +55,7 @@ fn manifest_json() -> Value {
     json!({
         "name": "search", "version": env!("CARGO_PKG_VERSION"), "protocol": "1.1",
         "tools": [
-            {"name": "web_search", "direct": true, "label": "Searched", "preview": "\"{query}\"", "description": "Search the web (keyless: tavily, exa, duckduckgo, bing, github; better with SEARXNG_BASE_URL, TAVILY_API_KEY, BRAVE_API_KEY, or EXA_API_KEY set)", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}, "provider": {"type": "string"}}, "required": ["query"]}, "snippet": "web_search <query>", "read_only": true},
+            {"name": "web_search", "direct": true, "label": "Searched", "preview": "\"{query}\"", "description": "Search the web. Use provider auto for automatic fallback. Keyless: tavily, exa, duckduckgo, bing, github; better with SEARXNG_BASE_URL, TAVILY_API_KEY, BRAVE_API_KEY, or EXA_API_KEY set.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}, "provider": {"type": "string", "default": "auto", "enum": ["auto", "searxng", "tavily", "brave", "exa", "duckduckgo", "bing", "github"]}}, "required": ["query"]}, "snippet": "web_search <query>", "read_only": true},
             {"name": "web_fetch", "direct": true, "label": "Fetched", "preview": "{url}", "description": "Fetch a URL and return its text content", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}, "snippet": "web_fetch <url>", "read_only": true}
         ],
         "commands": ["/search"], "hooks": [],
@@ -116,7 +116,7 @@ fn strip_tags(html: &str) -> String {
 fn to_json(results: Vec<Result_>) -> Vec<Value> {
     results
         .into_iter()
-        .map(|r| json!({"title": r.title, "url": r.url, "snippet": r.snippet}))
+        .map(|r| json!({"title": r.title, "url": r.url, "snippet": r.snippet.chars().take(600).collect::<String>()}))
         .collect()
 }
 
@@ -593,7 +593,14 @@ async fn search(
     n: usize,
     pinned: Option<&str>,
 ) -> Result<(String, Vec<Value>), String> {
-    let providers: [(&str, Provider<'_>); 7] = [
+    let normalized = pinned.unwrap_or_default().trim().to_ascii_lowercase();
+    let pinned = match normalized.as_str() {
+        "" | "auto" | "default" => None,
+        "ddg" => Some("duckduckgo"),
+        p => Some(p),
+    };
+    let n = n.clamp(1, 20);
+    let mut providers: [(&str, Provider<'_>); 7] = [
         ("searxng", |h, q, n| Box::pin(searxng(h, q, n))),
         ("tavily", |h, q, n| Box::pin(tavily(h, q, n))),
         ("brave", |h, q, n| Box::pin(brave(h, q, n))),
@@ -602,25 +609,31 @@ async fn search(
         ("bing", |h, q, n| Box::pin(bing(h, q, n))),
         ("github", |h, q, n| Box::pin(github(h, q, n))),
     ];
-    if let Some(p) = pinned
-        && !providers.iter().any(|(name, _)| *name == p)
-    {
-        return Err(format!("unknown provider '{p}'"));
+    if let Some(p) = pinned {
+        let Some(index) = providers.iter().position(|(name, _)| *name == p) else {
+            return Err(format!("unknown provider '{p}'"));
+        };
+        providers[..=index].rotate_right(1);
     }
+    let fallback = matches!(pinned, None | Some("bing" | "duckduckgo"));
     let mut errors = vec![];
     for (name, f) in providers {
-        if let Some(p) = pinned
-            && p != name
+        let seconds = if fallback { 6 } else { 20 };
+        match tokio::time::timeout(std::time::Duration::from_secs(seconds), f(http, query, n)).await
         {
-            continue;
+            Ok(Ok(Some(mut r))) if !r.is_empty() => {
+                r.truncate(n);
+                return Ok((name.to_string(), to_json(r)));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => errors.push(format!("{name}: {e}")),
+            Err(_) => errors.push(format!("{name}: timed out")),
         }
-        match f(http, query, n).await {
-            Ok(Some(r)) if !r.is_empty() => return Ok((name.to_string(), to_json(r))),
-            Ok(_) => {}
-            Err(e) => errors.push(format!("{name}: {e}")),
+        if !fallback {
+            break;
         }
     }
-    Err(match (errors.is_empty(), pinned) {
+    Err(match (errors.is_empty(), pinned.filter(|_| !fallback)) {
         (false, _) => errors.join("; "),
         (true, Some(p)) => format!("{p}: no results (or its key is not set)"),
         (true, None) => "no results from any provider; try a shorter query".into(),
@@ -679,7 +692,7 @@ async fn cli(query: String) -> anyhow::Result<()> {
     match search(&http, &query, 8, None).await {
         Ok((name, results)) => {
             let body = serde_json::to_string_pretty(&results)?;
-            println!("[{name}] {}", body.chars().take(4000).collect::<String>());
+            println!("[{name}] {}", body);
         }
         Err(e) => println!("search failed: {e}"),
     }
@@ -698,7 +711,7 @@ async fn call_tool(params: Value, http: &HttpCell) -> Value {
                 let pinned = args.get("provider").and_then(Value::as_str);
                 match search(http, q, n, pinned).await {
                     Ok((pname, results)) => {
-                        json!({"content": serde_json::to_string_pretty(&json!({"provider": pname, "results": results})).unwrap_or_default().chars().take(8000).collect::<String>()})
+                        json!({"content": serde_json::to_string_pretty(&json!({"provider": pname, "results": results})).unwrap_or_default()})
                     }
                     Err(e) => json!({"content": format!("error: {e}"), "is_error": true}),
                 }
@@ -787,7 +800,7 @@ async fn run() -> anyhow::Result<()> {
                     Err(e) => Ok(json!({"text": format!("search failed: {e:#}")})),
                     Ok(http) => match search(http, &argv.join(" "), 8, None).await {
                         Ok((name, results)) => Ok(
-                            json!({"text": format!("[{name}] {}", serde_json::to_string_pretty(&results).unwrap_or_default()).chars().take(4000).collect::<String>()}),
+                            json!({"text": format!("[{name}] {}", serde_json::to_string_pretty(&results).unwrap_or_default())}),
                         ),
                         Err(e) => Ok(json!({"text": format!("search failed: {e}")})),
                     },

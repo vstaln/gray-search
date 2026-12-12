@@ -28,7 +28,7 @@ SearXNG move earlier in the provider chain for better results.
 
 | Tool | What it does |
 |---|---|
-| `web_search` | Search the web. Provider chain: pinned > searxng > tavily > brave > exa > duckduckgo > bing > github. Params: `query` (required), `provider`, `max_results`. |
+| `web_search` | Search the web. `auto` (default): searxng > tavily > brave > exa > duckduckgo > bing > github. Bing and DuckDuckGo try the selected engine first, then fall back automatically. Other explicit selections stay pinned. Params: `query` (required), `provider`, `max_results`. |
 | `web_fetch` | Fetch a URL and return readable page text. |
 
 ## Commands
