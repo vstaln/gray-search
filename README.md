@@ -3,7 +3,7 @@
   <p><strong>Web search and page fetch for the agent — keyless providers out of the box, API keys upgrade the quality.</strong></p>
   <p>
     <a href="https://gray.alignment.id">Website</a> ·
-    <a href="https://github.com/vstaln/graysearch">Source</a> ·
+    <a href="https://github.com/vstaln/gray-search">Source</a> ·
     <a href="https://github.com/vstaln/gray">gray</a>
   </p>
   <p>
