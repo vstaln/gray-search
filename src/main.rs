@@ -587,6 +587,29 @@ type Provider<'a> = fn(
     Box<dyn std::future::Future<Output = anyhow::Result<Option<Vec<Result_>>>> + Send + 'a>,
 >;
 
+const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(120);
+
+static RATE_LIMITED: Mutex<Vec<(&'static str, std::time::Instant)>> = Mutex::new(Vec::new());
+
+fn is_rate_limit(error: &str) -> bool {
+    error.contains("429") || error.to_ascii_lowercase().contains("rate limit")
+}
+
+fn cooling_down(name: &str) -> Option<u64> {
+    let mut limited = RATE_LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    limited.retain(|(_, at)| at.elapsed() < RATE_LIMIT_COOLDOWN);
+    limited
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, at)| at.elapsed().as_secs())
+}
+
+fn note_rate_limit(name: &'static str) {
+    let mut limited = RATE_LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    limited.retain(|(n, _)| *n != name);
+    limited.push((name, std::time::Instant::now()));
+}
+
 async fn search(
     http: &reqwest::Client,
     query: &str,
@@ -618,6 +641,10 @@ async fn search(
     let fallback = matches!(pinned, None | Some("bing" | "duckduckgo"));
     let mut errors = vec![];
     for (name, f) in providers {
+        if fallback && let Some(ago) = cooling_down(name) {
+            errors.push(format!("{name}: skipped, rate-limited {ago}s ago"));
+            continue;
+        }
         let seconds = if fallback { 6 } else { 20 };
         match tokio::time::timeout(std::time::Duration::from_secs(seconds), f(http, query, n)).await
         {
@@ -626,7 +653,13 @@ async fn search(
                 return Ok((name.to_string(), to_json(r)));
             }
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => errors.push(format!("{name}: {e}")),
+            Ok(Err(e)) => {
+                let e = e.to_string();
+                if is_rate_limit(&e) {
+                    note_rate_limit(name);
+                }
+                errors.push(format!("{name}: {e}"));
+            }
             Err(_) => errors.push(format!("{name}: timed out")),
         }
         if !fallback {
