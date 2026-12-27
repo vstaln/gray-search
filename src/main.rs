@@ -17,6 +17,14 @@ use base64::Engine;
 use regex::Regex;
 use serde_json::{Value, json};
 
+mod fetch;
+#[cfg(test)]
+use fetch::{
+    CaptionTrack, decode_html_entities, is_public_http_url, needs_reader_fallback,
+    parse_timedtext_xml, parse_vtt, pick_caption_track, web_fetch_with, youtube_video_id,
+};
+use fetch::{strip_tags, web_fetch};
+
 #[derive(serde::Deserialize)]
 struct Request {
     #[serde(default)]
@@ -56,7 +64,7 @@ fn manifest_json() -> Value {
         "name": "search", "version": env!("CARGO_PKG_VERSION"), "protocol": "1.1",
         "tools": [
             {"name": "web_search", "direct": true, "label": "Searched", "preview": "\"{query}\"", "description": "Search the web. Use provider auto for automatic fallback. Keyless: tavily, exa, duckduckgo, bing, github; better with SEARXNG_BASE_URL, TAVILY_API_KEY, BRAVE_API_KEY, or EXA_API_KEY set.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}, "provider": {"type": "string", "default": "auto", "enum": ["auto", "searxng", "tavily", "brave", "exa", "duckduckgo", "bing", "github"]}}, "required": ["query"]}, "snippet": "web_search <query>", "read_only": true},
-            {"name": "web_fetch", "direct": true, "label": "Fetched", "preview": "{url}", "description": "Fetch a URL and return its text content", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}, "snippet": "web_fetch <url>", "read_only": true}
+            {"name": "web_fetch", "direct": true, "label": "Fetched", "preview": "{url}", "description": "Fetch a URL and return readable text (falls back to Jina Reader on blocked/JS pages and extracts transcripts for YouTube URLs)", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}, "snippet": "web_fetch <url>", "read_only": true}
         ],
         "commands": ["/search"], "hooks": [],
     })
@@ -69,48 +77,9 @@ fn manifest_json() -> Value {
 /// a build failure surfaces as a tool error, not a spawn failure.
 type HttpCell = tokio::sync::OnceCell<reqwest::Client>;
 
-fn error_chain(e: &reqwest::Error) -> String {
-    let mut out = e.to_string();
-    let mut source = std::error::Error::source(e);
-    while let Some(cause) = source {
-        out.push_str(": ");
-        out.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    out
-}
-
-async fn fetch_page(
-    http: &reqwest::Client,
-    url: &str,
-) -> Result<(reqwest::StatusCode, String), reqwest::Error> {
-    let resp = match http.get(url).send().await {
-        Err(e) if e.is_timeout() || e.is_connect() => http.get(url).send().await?,
-        other => other?,
-    };
-    let status = resp.status();
-    Ok((status, resp.text().await?))
-}
-
 async fn http_client(cell: &HttpCell) -> anyhow::Result<&reqwest::Client> {
     cell.get_or_try_init(|| std::future::ready(ua_client()))
         .await
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut no_js = html.to_string();
-    for tag in ["script", "style"] {
-        let re = Regex::new(&format!(r"(?is)<{tag}[^>]*>.*?</{tag}>")).unwrap();
-        no_js = re.replace_all(&no_js, " ").into();
-    }
-    let no_js = no_js;
-    let re = Regex::new(r"(?s)<[^>]+>").unwrap();
-    let no_tags = re.replace_all(&no_js, " ");
-    Regex::new(r"\s+")
-        .unwrap()
-        .replace_all(&no_tags, " ")
-        .trim()
-        .to_string()
 }
 
 fn to_json(results: Vec<Result_>) -> Vec<Value> {
@@ -758,16 +727,9 @@ async fn call_tool(params: Value, http: &HttpCell) -> Value {
                     .get("max_chars")
                     .and_then(Value::as_u64)
                     .unwrap_or(8000) as usize;
-                match fetch_page(http, url).await {
-                    Ok((status, html)) if status.is_success() => {
-                        json!({"content": strip_tags(&html).chars().take(max).collect::<String>()})
-                    }
-                    Ok((status, _)) => {
-                        json!({"content": format!("error: HTTP {status} fetching {url}"), "is_error": true})
-                    }
-                    Err(e) => {
-                        json!({"content": format!("error: {}", error_chain(&e)), "is_error": true})
-                    }
+                match web_fetch(http, url, max).await {
+                    Ok(content) => json!({"content": content}),
+                    Err(e) => json!({"content": format!("error: {e}"), "is_error": true}),
                 }
             }
         },

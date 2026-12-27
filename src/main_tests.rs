@@ -75,3 +75,209 @@ fn relevance_gate_handles_stopword_only_queries() {
     };
     assert!(result_relevant("how to", &r));
 }
+
+#[test]
+fn decode_html_entities_handles_named_and_numeric() {
+    assert_eq!(
+        decode_html_entities("Tom &amp; Jerry&#39;s &quot;A&quot; &lt;b&gt; &#x21; &#65;&nbsp;Z"),
+        "Tom & Jerry's \"A\" <b> ! A Z"
+    );
+}
+
+#[test]
+fn youtube_video_id_parses_all_common_formats() {
+    assert_eq!(
+        youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        youtube_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        youtube_video_id("https://m.youtube.com/shorts/dQw4w9WgXcQ").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        youtube_video_id("https://www.youtube.com/live/dQw4w9WgXcQ").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        youtube_video_id("https://www.youtube.com/embed/dQw4w9WgXcQ").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert_eq!(youtube_video_id("https://www.youtube.com/@channel"), None);
+    assert_eq!(
+        youtube_video_id("https://example.com/watch?v=dQw4w9WgXcQ"),
+        None
+    );
+    assert_eq!(youtube_video_id("https://youtu.be/short"), None);
+}
+
+#[test]
+fn pick_caption_track_prefers_manual_english_over_auto_over_other() {
+    let tracks = vec![
+        CaptionTrack {
+            lang: "es".into(),
+            is_auto: false,
+            base_url: "es".into(),
+        },
+        CaptionTrack {
+            lang: "en".into(),
+            is_auto: true,
+            base_url: "en-asr".into(),
+        },
+        CaptionTrack {
+            lang: "en-US".into(),
+            is_auto: false,
+            base_url: "en-man".into(),
+        },
+    ];
+    assert_eq!(pick_caption_track(&tracks).unwrap().base_url, "en-man");
+
+    let no_manual_en = vec![
+        CaptionTrack {
+            lang: "es".into(),
+            is_auto: false,
+            base_url: "es".into(),
+        },
+        CaptionTrack {
+            lang: "en".into(),
+            is_auto: true,
+            base_url: "en-asr".into(),
+        },
+    ];
+    assert_eq!(
+        pick_caption_track(&no_manual_en).unwrap().base_url,
+        "en-asr"
+    );
+
+    let only_other = vec![
+        CaptionTrack {
+            lang: "fr".into(),
+            is_auto: true,
+            base_url: "fr-asr".into(),
+        },
+        CaptionTrack {
+            lang: "de".into(),
+            is_auto: false,
+            base_url: "de-man".into(),
+        },
+    ];
+    assert_eq!(pick_caption_track(&only_other).unwrap().base_url, "de-man");
+}
+
+#[test]
+fn parse_timedtext_xml_handles_format3_and_classic_entities() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body>
+        <p t="0" d="1000"><s>We&amp;#39;re</s> <s>no strangers</s></p>
+        <p t="1000" d="1000">We&#39;re no strangers</p>
+        <p t="2000" d="1000">to love &amp; joy</p>
+    </body></timedtext>"#;
+    assert_eq!(
+        parse_timedtext_xml(xml),
+        "We're no strangers\nto love & joy"
+    );
+
+    let classic = r#"<transcript><text start="0">Hello &amp;amp; hi</text><text start="1">World</text></transcript>"#;
+    assert_eq!(parse_timedtext_xml(classic), "Hello & hi\nWorld");
+}
+
+#[test]
+fn parse_vtt_strips_headers_timings_tags_and_rolling_duplicates() {
+    let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:03.000\n<c>Hello</c> world\n\n00:00:03.000 --> 00:00:05.000\nHello world\nHello world again\n\nNOTE ignore this\nstill note\n\n00:00:05.000 --> 00:00:06.000\nDone &amp; dusted\n";
+    assert_eq!(parse_vtt(vtt), "Hello world again\nDone & dusted");
+}
+
+#[test]
+fn is_public_http_url_blocks_private_loopback_and_jina() {
+    assert!(is_public_http_url("https://example.com/page"));
+    assert!(is_public_http_url("http://1.1.1.1/"));
+    assert!(!is_public_http_url("http://localhost:8080/secret"));
+    assert!(!is_public_http_url("http://127.0.0.1:3000/"));
+    assert!(!is_public_http_url("http://10.0.0.1/admin"));
+    assert!(!is_public_http_url("http://192.168.1.1/"));
+    assert!(!is_public_http_url("http://172.16.0.5/"));
+    assert!(!is_public_http_url("http://100.64.0.1/"));
+    assert!(!is_public_http_url("http://[::1]:8000/"));
+    assert!(!is_public_http_url("http://printer.local/"));
+    assert!(!is_public_http_url("https://r.jina.ai/https://example.com"));
+    assert!(!is_public_http_url("file:///etc/passwd"));
+}
+
+#[test]
+fn needs_reader_fallback_triggers_on_blocks_and_js_shells() {
+    use reqwest::StatusCode;
+    assert!(needs_reader_fallback(StatusCode::FORBIDDEN, "blocked", ""));
+    assert!(needs_reader_fallback(StatusCode::TOO_MANY_REQUESTS, "", ""));
+    assert!(!needs_reader_fallback(
+        StatusCode::NOT_FOUND,
+        "not found",
+        ""
+    ));
+    assert!(needs_reader_fallback(
+        StatusCode::OK,
+        "<html><body>Please enable JavaScript to view this page.</body></html>",
+        "Please enable JavaScript to view this page."
+    ));
+    let spa = format!(
+        "<html><body><div id=\"root\"></div><!-- {} --></body></html>",
+        "x".repeat(1600)
+    );
+    assert!(needs_reader_fallback(StatusCode::OK, &spa, ""));
+    let normal = "a".repeat(250);
+    assert!(!needs_reader_fallback(
+        StatusCode::OK,
+        &format!("<p>{normal}</p>"),
+        &normal
+    ));
+}
+
+async fn spawn_mock_http(status: &'static str, body: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn web_fetch_falls_back_to_reader_on_403_and_js_shell() {
+    let http = ua_client().unwrap();
+    let blocked = spawn_mock_http("403 Forbidden", "<html>Cloudflare</html>").await;
+    let reader = spawn_mock_http("200 OK", "# Rendered Markdown Article").await;
+
+    let got = web_fetch_with(&http, &format!("{blocked}/article"), 4000, &reader, true)
+        .await
+        .unwrap();
+    assert_eq!(got, "# Rendered Markdown Article");
+
+    // Private loopback URL must NOT fall back to reader when allow_private_jina is false.
+    let err = web_fetch_with(&http, &format!("{blocked}/article"), 4000, &reader, false)
+        .await
+        .unwrap_err();
+    assert!(err.contains("403"), "got {err}");
+
+    let js_shell = spawn_mock_http(
+        "200 OK",
+        "<html><body><noscript>You need to enable JavaScript to run this app.</noscript></body></html>",
+    )
+    .await;
+    let got2 = web_fetch_with(&http, &format!("{js_shell}/app"), 4000, &reader, true)
+        .await
+        .unwrap();
+    assert_eq!(got2, "# Rendered Markdown Article");
+}

@@ -29,7 +29,7 @@ SearXNG move earlier in the provider chain for better results.
 | Tool | What it does |
 |---|---|
 | `web_search` | Search the web. `auto` (default): searxng > tavily > brave > exa > duckduckgo > bing > github. Bing and DuckDuckGo try the selected engine first, then fall back automatically. Other explicit selections stay pinned. Params: `query` (required), `provider`, `max_results`. |
-| `web_fetch` | Fetch a URL and return readable page text. |
+| `web_fetch` | Fetch a URL and return readable text. Falls back to Jina Reader (`r.jina.ai`) for public URLs blocked with 401/403/429/503 or returning JS shells (set `GRAY_SEARCH_NO_JINA=1` to disable), and extracts transcripts directly for YouTube URLs. |
 
 ## Commands
 
