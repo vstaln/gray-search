@@ -31,6 +31,23 @@ SearXNG move earlier in the provider chain for better results.
 | `web_search` | Search the web. `auto` (default): searxng > tavily > brave > exa > duckduckgo > bing > github. Bing and DuckDuckGo try the selected engine first, then fall back automatically. Other explicit selections stay pinned. Params: `query` (required), `provider`, `max_results`. |
 | `web_fetch` | Fetch a URL and return readable page text. |
 
+## Parts
+
+Three plugins that used to be separate are parts of this one. They are off
+unless you turn them on, so search stays two tools for everyone else. Turn one
+on with `gray plugin enable search/browse`, or from the plugin's page in the app. Anyone who
+had the old plugin installed keeps it: updating moves them here with that part
+on.
+
+| Part | Was | Tools |
+|---|---|---|
+| `browse` | `gray-browse` | `browse` (page text with its links, or raw HTML; `FIRECRAWL_API_KEY` for pages that need JavaScript), `browse_pdf`, `browse_youtube`, `gh_clone` |
+| `searchapi` | `gray-searchapi` | `brave_web_search`, `serpapi_search`, `linkup_search`, and `/searchapi` to see which keys are set |
+| `web` | `gray-web` | `web_query` |
+
+Keys and files stay where they were: `~/.gray/searchapi/config.json`,
+`~/.gray/browse/` and `~/.gray/web/instances.txt`.
+
 ## Commands
 
 | Command | What it does |

@@ -1,6 +1,6 @@
 [package]
 name = "gray-search"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -9,6 +9,7 @@ description = "Web search tools (web_search, web_fetch) and /search for Gray age
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+lopdf = "0.45"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

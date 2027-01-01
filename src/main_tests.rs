@@ -75,3 +75,74 @@ fn relevance_gate_handles_stopword_only_queries() {
     };
     assert!(result_relevant("how to", &r));
 }
+
+fn names(m: &Value, key: &str) -> Vec<String> {
+    m[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().or(t.as_str()).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn without_parts_the_plugin_offers_what_it_always_did() {
+    let m = manifest_json(&parts::Parts::with(&[]));
+    assert_eq!(names(&m, "tools"), ["web_search", "web_fetch"]);
+    assert_eq!(names(&m, "commands"), ["/search"]);
+    assert_eq!(names(&m, "parts"), ["browse", "searchapi", "web"]);
+    assert!(
+        PARTS.iter().all(|p| !p.default),
+        "people who only searched before must see no new tools"
+    );
+}
+
+#[test]
+fn each_part_brings_back_its_plugins_tools_and_commands() {
+    let m = manifest_json(&parts::Parts::with(&["browse", "searchapi", "web"]));
+    assert_eq!(
+        names(&m, "tools"),
+        [
+            "web_search",
+            "web_fetch",
+            "browse",
+            "browse_pdf",
+            "browse_youtube",
+            "gh_clone",
+            "brave_web_search",
+            "serpapi_search",
+            "linkup_search",
+            "web_query",
+        ]
+    );
+    assert_eq!(names(&m, "commands"), ["/search", "/searchapi"]);
+    assert!(m["command_descriptions"]["/searchapi"].is_string());
+}
+
+#[test]
+fn every_part_tool_reaches_its_plugin_and_only_while_the_part_is_on() {
+    let on = parts::Parts::with(&["browse", "searchapi", "web"]);
+    let off = parts::Parts::with(&[]);
+    // Empty arguments are refused before anything touches the network.
+    for tool in [
+        "browse",
+        "browse_pdf",
+        "pdf_extract",
+        "browse_youtube",
+        "youtube_transcript",
+        "gh_clone",
+        "brave_web_search",
+        "serpapi_search",
+        "linkup_search",
+        "web_query",
+    ] {
+        let r = part_tool(&on, tool, &json!({})).unwrap_or_else(|| panic!("{tool} has no owner"));
+        assert_eq!(r["is_error"], true, "{tool}");
+        assert!(
+            !r["content"].as_str().unwrap().contains("unknown tool"),
+            "{tool}"
+        );
+        assert!(part_tool(&off, tool, &json!({})).is_none(), "{tool}");
+    }
+    assert!(part_tool(&on, "nope", &json!({})).is_none());
+}

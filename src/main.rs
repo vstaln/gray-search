@@ -10,12 +10,76 @@
 //! repo-search JSON API is keyless and sits last: wrong shape for
 //! non-dev questions, but it stays reachable where SERPs are blocked.
 
+//!
+//! Three former plugins live in `mods/`, close to verbatim, as parts that are
+//! off unless switched on: `browse` (readable pages, PDFs, video transcripts,
+//! repo clones), `searchapi` (Brave, SerpApi and Linkup by key) and `web`
+//! (`web_query`). Each keeps its tool names, keys and `~/.gray/<name>/` files.
+
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use regex::Regex;
 use serde_json::{Value, json};
+
+#[allow(dead_code)]
+#[path = "mods/browse.rs"]
+mod browse;
+mod parts;
+#[allow(dead_code)]
+#[path = "mods/searchapi.rs"]
+mod searchapi;
+#[allow(dead_code)]
+#[path = "mods/web.rs"]
+mod web;
+
+const PARTS: &[parts::Part] = &[
+    parts::Part {
+        name: "browse",
+        default: false,
+        description: "read pages with their links, PDFs and video transcripts, and clone repos",
+    },
+    parts::Part {
+        name: "searchapi",
+        default: false,
+        description: "search Brave, SerpApi or Linkup directly with your own key",
+    },
+    parts::Part {
+        name: "web",
+        default: false,
+        description: "the web_query tool: DuckDuckGo, then public SearXNG servers",
+    },
+];
+
+/// Which parts are on. The host restarts the sidecar when parts.json changes,
+/// so one read per process is enough.
+fn parts() -> &'static parts::Parts {
+    static PARTS_ON: std::sync::OnceLock<parts::Parts> = std::sync::OnceLock::new();
+    PARTS_ON.get_or_init(|| parts::Parts::load("search", PARTS))
+}
+
+/// A tool from one of the parts, or None when no part that is on owns it.
+/// These shell out to curl, so callers run them off the async threads.
+fn part_tool(parts: &parts::Parts, name: &str, args: &Value) -> Option<Value> {
+    let wrap = |r: Result<String, String>| match r {
+        Ok(text) => json!({"content": text}),
+        Err(text) => json!({"content": text, "is_error": true}),
+    };
+    match name {
+        "web_query" if parts.on("web") => Some(wrap(web::call_tool(name, args))),
+        "browse" | "browse_pdf" | "browse_youtube" | "gh_clone" | "pdf_extract"
+        | "youtube_transcript"
+            if parts.on("browse") =>
+        {
+            Some(wrap(browse::call_tool(name, args)))
+        }
+        "brave_web_search" | "serpapi_search" | "linkup_search" if parts.on("searchapi") => {
+            Some(searchapi::call_tool(name, args))
+        }
+        _ => None,
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct Request {
@@ -51,15 +115,35 @@ fn ua_client() -> anyhow::Result<reqwest::Client> {
 /// The plugin manifest, identical on the wire (`plugin/manifest` result)
 /// and on the CLI (`gray-search manifest`, the host's registration probe).
 /// Version tracks Cargo.toml via `env!` so the two can never drift.
-fn manifest_json() -> Value {
-    json!({
+fn manifest_json(parts: &parts::Parts) -> Value {
+    let mut m = json!({
         "name": "search", "version": env!("CARGO_PKG_VERSION"), "protocol": "1.1",
         "tools": [
             {"name": "web_search", "direct": true, "label": "Searched", "preview": "\"{query}\"", "description": "Search the web. Use provider auto for automatic fallback. Keyless: tavily, exa, duckduckgo, bing, github; better with SEARXNG_BASE_URL, TAVILY_API_KEY, BRAVE_API_KEY, or EXA_API_KEY set.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}, "provider": {"type": "string", "default": "auto", "enum": ["auto", "searxng", "tavily", "brave", "exa", "duckduckgo", "bing", "github"]}}, "required": ["query"]}, "snippet": "web_search <query>", "read_only": true},
             {"name": "web_fetch", "direct": true, "label": "Fetched", "preview": "{url}", "description": "Fetch a URL and return its text content", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}, "snippet": "web_fetch <url>", "read_only": true}
         ],
         "commands": ["/search"], "hooks": [],
-    })
+        "parts": parts.manifest(PARTS),
+    });
+    for (name, part) in [
+        ("browse", browse::manifest as fn() -> Value),
+        ("searchapi", searchapi::manifest),
+        ("web", web::manifest),
+    ] {
+        if !parts.on(name) {
+            continue;
+        }
+        let part = part();
+        for key in ["tools", "commands"] {
+            if let (Some(all), Some(more)) = (m[key].as_array_mut(), part[key].as_array()) {
+                all.extend(more.iter().cloned());
+            }
+        }
+        if let Some(d) = part.get("command_descriptions") {
+            m["command_descriptions"] = d.clone();
+        }
+    }
+    m
 }
 
 /// Shared HTTP client, built lazily on first use. `reqwest::Client::build`
@@ -686,11 +770,23 @@ fn main() {
         // invokes it before writing a single frame, and a silent exit there is
         // reported as a spawn failure.
         Some("manifest") => {
-            println!("{}", manifest_json());
+            println!("{}", manifest_json(parts()));
             return;
         }
         Some("help") | Some("--help") | Some("-h") => {
             println!("{USAGE}");
+            return;
+        }
+        // `gray searchapi <verb>` reaches a merged plugin with the part's name
+        // in front.
+        Some("searchapi") if parts().on("searchapi") => {
+            match searchapi::cli(&args[1..]) {
+                Ok(t) => println!("{t}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         // `gray search <query>` forwards the words as argv. Without this arm
@@ -771,7 +867,16 @@ async fn call_tool(params: Value, http: &HttpCell) -> Value {
                 }
             }
         },
-        _ => json!({"content": format!("error: unknown tool {name}"), "is_error": true}),
+        _ => {
+            let (tool, args) = (name.to_string(), args);
+            tokio::task::spawn_blocking(move || part_tool(parts(), &tool, &args))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(
+                    || json!({"content": format!("error: unknown tool {name}"), "is_error": true}),
+                )
+        }
     }
 }
 
@@ -817,7 +922,7 @@ async fn run() -> anyhow::Result<()> {
             continue;
         }
         let reply: anyhow::Result<Value> = match request.method.as_str() {
-            "plugin/manifest" => Ok(manifest_json()),
+            "plugin/manifest" => Ok(manifest_json(parts())),
             "command/run" => {
                 let argv: Vec<String> = params
                     .get("argv")
@@ -829,6 +934,15 @@ async fn run() -> anyhow::Result<()> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let command = params.get("name").and_then(Value::as_str);
+                if command == Some("/searchapi") && parts().on("searchapi") {
+                    let text = searchapi::cli(&argv).unwrap_or_else(|e| e);
+                    write_response(
+                        &stdout,
+                        &json!({"id": request.id, "result": {"text": text}}),
+                    )?;
+                    continue;
+                }
                 match http_client(&http).await {
                     Err(e) => Ok(json!({"text": format!("search failed: {e:#}")})),
                     Ok(http) => match search(http, &argv.join(" "), 8, None).await {
